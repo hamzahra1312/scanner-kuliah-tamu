@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Scanner Check-in Kuliah Tamu</title>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+  :root{--ink:#16140F;--muted:#5B584F;--line:#E7E2CF;--yellow:#FFD100;--ok:#1E7B3A;--warn:#B26A00;--bad:#B3261E}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:Arial,Helvetica,sans-serif;color:var(--ink);background:#fff}
+  header{background:var(--yellow);padding:14px 16px;font-weight:bold;font-size:17px}
+  main{padding:16px;max-width:520px;margin:auto}
+  .stats{display:flex;gap:10px;margin-bottom:14px}
+  .stat{flex:1;border:1px solid var(--line);border-radius:6px;padding:10px;text-align:center}
+  .stat b{display:block;font-size:26px}
+  .stat span{font-size:12px;color:var(--muted)}
+  #reader{width:100%;border-radius:6px;overflow:hidden;border:1px solid var(--line)}
+  .result{margin-top:14px;border-radius:6px;padding:16px;font-size:16px;line-height:1.4;display:none}
+  .result.ok{display:block;background:#E6F4EA;border:2px solid var(--ok)}
+  .result.used{display:block;background:#FFF4E0;border:2px solid var(--warn)}
+  .result.bad{display:block;background:#FCE8E6;border:2px solid var(--bad)}
+  .result .big{font-size:22px;font-weight:bold}
+  label{font-size:13px;color:var(--muted);display:block;margin:14px 0 4px}
+  input{width:100%;padding:12px;font-size:16px;border:1px solid #bbb;border-radius:6px}
+  button{margin-top:8px;width:100%;padding:12px;font-size:16px;font-weight:bold;border:0;border-radius:6px;background:var(--ink);color:#fff;cursor:pointer}
+  button.ghost{background:#fff;color:var(--ink);border:1px solid #bbb}
+  button:focus-visible,input:focus-visible{outline:3px solid var(--yellow);outline-offset:2px}
+  #app{display:none}
+  .muted{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<header>Check-in Kuliah Tamu · Leadership in Digital Era</header>
+<main>
+  <section id="login">
+    <label for="pin">PIN panitia</label>
+    <input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="6 digit">
+    <button id="masuk">Mulai scan</button>
+    <p id="pinmsg" class="muted"></p>
+  </section>
+
+  <section id="app">
+    <div class="stats">
+      <div class="stat"><b id="sMasuk">0</b><span>sudah masuk</span></div>
+      <div class="stat"><b id="sTiket">0</b><span>tiket terdaftar</span></div>
+    </div>
+    <div id="reader"></div>
+    <div id="result" class="result" role="status" aria-live="polite"></div>
+
+    <label for="manual">Ketik Ticket ID (jika QR tidak terbaca)</label>
+    <input id="manual" placeholder="LDE-XXXXXX" autocapitalize="characters">
+    <button id="cek">Check-in</button>
+    <button id="keluar" class="ghost">Keluar (hapus PIN dari HP ini)</button>
+    <p class="muted">Satu tiket hanya bisa dipakai satu kali. Data tersimpan otomatis di Google Sheets.</p>
+  </section>
+</main>
+
+<script>
+  var API = 'https://script.google.com/macros/s/AKfycbyOkdWPiQBrj84gT1ErgSmB8trbj-g2rNVzIq4eqWm0ZtbRWUGHUbRVSUIbvqP6dGaF/exec';
+  var PIN = '', busy = false, lastId = '', lastAt = 0, scanner = null;
+  var $ = function (id) { return document.getElementById(id); };
+
+  function show(cls, html) { var r = $('result'); r.className = 'result ' + cls; r.innerHTML = html; }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+  function setStats(s) { if (!s) return; $('sMasuk').textContent = s.masuk; $('sTiket').textContent = s.tiket; }
+  function save(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
+  function load(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+
+  function call(params) {
+    var q = Object.keys(params).map(function (k) { return k + '=' + encodeURIComponent(params[k]); }).join('&');
+    return fetch(API + '?' + q, { redirect: 'follow' }).then(function (r) { return r.json(); });
+  }
+
+  function login(pin, silent) {
+    PIN = pin;
+    $('pinmsg').textContent = 'Memeriksa PIN...';
+    call({ action: 'stats', pin: PIN }).then(function (r) {
+      if (!r.ok) { $('pinmsg').textContent = 'PIN salah. Coba lagi.'; save('pin', null); return; }
+      save('pin', PIN);
+      $('login').style.display = 'none'; $('app').style.display = 'block';
+      setStats(r.stats); startScanner();
+    }).catch(function () { $('pinmsg').textContent = 'Gagal terhubung. Periksa internet, lalu coba lagi.'; });
+  }
+
+  $('masuk').onclick = function () { login($('pin').value.trim()); };
+  $('pin').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('masuk').onclick(); });
+  $('keluar').onclick = function () { save('pin', null); location.reload(); };
+
+  function submit(id) {
+    id = String(id || '').trim().toUpperCase();
+    if (!id || busy) return;
+    var now = Date.now();
+    if (id === lastId && now - lastAt < 4000) return;
+    lastId = id; lastAt = now; busy = true;
+    show('used', 'Memeriksa ' + esc(id) + '...');
+    call({ action: 'checkin', pin: PIN, id: id }).then(function (r) {
+      busy = false;
+      if (r.ok) {
+        show('ok', '<div class="big">✓ Silakan masuk</div>' + esc(r.nama) + '<br><span class="muted">' + esc(r.kelas) + ' · ' + esc(r.id) + '</span>');
+        setStats(r.stats);
+        if (navigator.vibrate) navigator.vibrate(120);
+      } else if (r.code === 'used') {
+        show('used', '<div class="big">! Tiket sudah dipakai</div>' + esc(r.nama) + '<br>' + esc(r.msg));
+      } else {
+        show('bad', '<div class="big">✕ ' + esc(r.msg) + '</div>' + esc(r.id || ''));
+      }
+    }).catch(function () { busy = false; show('bad', 'Gagal terhubung. Periksa internet, lalu scan ulang.'); });
+  }
+
+  $('cek').onclick = function () { submit($('manual').value); $('manual').value = ''; };
+  $('manual').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('cek').onclick(); });
+
+  function startScanner() {
+    if (typeof Html5Qrcode === 'undefined') { show('bad', 'Pemindai gagal dimuat. Gunakan kolom Ticket ID di bawah.'); return; }
+    scanner = new Html5Qrcode('reader');
+    scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 220 }, function (text) { submit(text); }, function () {})
+      .catch(function () { show('bad', 'Kamera belum diizinkan. Ketuk ikon gembok di alamat situs, izinkan Kamera, lalu muat ulang halaman.'); });
+  }
+
+  var saved = load('pin');
+  if (saved) login(saved, true);
+</script>
+</body>
+</html>
